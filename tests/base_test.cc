@@ -277,5 +277,100 @@ TEST(MetadataTest, FromSt209450RwtmFlag) {
   EXPECT_THAT(metadata, DynamicMetadataEq(expected_metadata));
 }
 
+TEST(MetadataTest_St209450Roundtrip, NoAdaptiveToneMapRoundtripIsValid) {
+  DynamicMetadata metadata = {
+      .hdr_reference_white = DynamicMetadata::kDefaultHdrReferenceWhite,
+      .has_adaptive_tone_map_flag = false,
+  };
+  EXPECT_TRUE(IsValid(metadata));
+
+  auto st209450_data_or = ToSt209450(metadata);
+  ASSERT_TRUE(st209450_data_or.ok());
+  auto metadata_rt_or = FromSt209450(*st209450_data_or);
+  ASSERT_TRUE(metadata_rt_or.ok());
+  EXPECT_TRUE(IsValid(*metadata_rt_or));
+  EXPECT_THAT(*metadata_rt_or, DynamicMetadataEq(metadata));
+}
+
+TEST(MetadataTest, RejectsUnorderedAndBaselineHeadrooms) {
+  DynamicMetadata metadata = {
+      .hdr_reference_white = DynamicMetadata::kDefaultHdrReferenceWhite,
+      .has_adaptive_tone_map_flag = true,
+      .baseline_hdr_headroom_log2 = 3.0f,
+      .use_reference_white_tone_mapping_flag = false,
+      .gain_application_space_chromaticities =
+          DynamicMetadata::kChromaticitiesRec2020,
+  };
+  metadata.rules.push_back({
+      .alternate_hdr_headroom_log2 = 1.5f,
+      .curve = {{.x = 1.0f, .y = -0.5f}},
+      .use_pchip_slope = true,
+      .mix = {.rgb = {0.0f, 0.0f, 0.0f},
+              .max = 1.0f,
+              .min = 0.0f,
+              .component = 0.0f},
+  });
+  metadata.rules.push_back({
+      .alternate_hdr_headroom_log2 = 0.0f,
+      .curve = {{.x = 1.0f, .y = -1.0f}},
+      .use_pchip_slope = true,
+      .mix = {.rgb = {0.0f, 0.0f, 0.0f},
+              .max = 1.0f,
+              .min = 0.0f,
+              .component = 0.0f},
+  });
+
+  EXPECT_FALSE(IsValid(metadata));
+  auto decreasing_status = ToSt209450(metadata);
+  EXPECT_FALSE(decreasing_status.ok());
+  EXPECT_EQ(decreasing_status.status().code(),
+            absl::StatusCode::kInvalidArgument);
+
+  metadata.rules.resize(1);
+  metadata.rules[0].alternate_hdr_headroom_log2 = 3.0f;
+  metadata.rules[0].curve[0].y = 0.0f;
+  EXPECT_FALSE(IsValid(metadata));
+  auto baseline_eq_status = ToSt209450(metadata);
+  EXPECT_FALSE(baseline_eq_status.ok());
+  EXPECT_EQ(baseline_eq_status.status().code(),
+            absl::StatusCode::kInvalidArgument);
+}
+
+TEST(MetadataTest, RejectsInvalidCurvePoints) {
+  DynamicMetadata metadata = {
+      .hdr_reference_white = DynamicMetadata::kDefaultHdrReferenceWhite,
+      .has_adaptive_tone_map_flag = true,
+      .baseline_hdr_headroom_log2 = 3.0f,
+      .use_reference_white_tone_mapping_flag = false,
+      .gain_application_space_chromaticities =
+          DynamicMetadata::kChromaticitiesRec2020,
+  };
+  metadata.rules.push_back({
+      .alternate_hdr_headroom_log2 = 1.0f,
+      .curve = {{.x = 2.0f, .y = -0.5f}, {.x = 1.0f, .y = -0.5f}},
+      .use_pchip_slope = true,
+      .mix = {.rgb = {0.0f, 0.0f, 0.0f},
+              .max = 1.0f,
+              .min = 0.0f,
+              .component = 0.0f},
+  });
+
+  // Decreasing x.
+  EXPECT_FALSE(IsValid(metadata));
+  auto decreasing_x_status = ToSt209450(metadata);
+  EXPECT_FALSE(decreasing_x_status.ok());
+  EXPECT_EQ(decreasing_x_status.status().code(),
+            absl::StatusCode::kInvalidArgument);
+
+  // Distinct float x that round to the same encoded x, with different y.
+  metadata.rules[0].curve = {{.x = 1.0f, .y = -0.5f},
+                             {.x = 1.0001f, .y = -0.6f}};
+  EXPECT_FALSE(IsValid(metadata));
+  auto same_x_diff_y_status = ToSt209450(metadata);
+  EXPECT_FALSE(same_x_diff_y_status.ok());
+  EXPECT_EQ(same_x_diff_y_status.status().code(),
+            absl::StatusCode::kInvalidArgument);
+}
+
 }  // namespace
 }  // namespace smpte2094_50

@@ -327,6 +327,15 @@ mod tests {
         assert!(mapper.is_identity());
         let out = mapper.tone_map_pixel([0.5, 0.5, 0.5]);
         assert_eq!(out, [0.5, 0.5, 0.5]);
+
+        // Decoded no-tone-map metadata leaves unused fields at default zeros and must also work.
+        let minimal = DynamicMetadata {
+            hdr_reference_white: DEFAULT_HDR_REFERENCE_WHITE,
+            has_adaptive_tone_map_flag: false,
+            ..Default::default()
+        };
+        let minimal_mapper = ToneMapper::new(&minimal, 2.0).unwrap();
+        assert!(minimal_mapper.is_identity());
     }
 
     #[gtest]

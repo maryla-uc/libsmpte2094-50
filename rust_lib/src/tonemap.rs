@@ -238,7 +238,10 @@ impl ToneMapper {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::{ControlPoint, ToneMappingRule};
+    use crate::utils::{
+        ControlPoint, ToneMappingRule, CHROMATICITIES_REC2020, DEFAULT_BASELINE_HDR_HEADROOM_LOG2,
+        DEFAULT_HDR_REFERENCE_WHITE,
+    };
     use googletest::prelude::*;
 
     const EPSILON: f32 = 1e-4;
@@ -304,12 +307,10 @@ mod tests {
     #[gtest]
     fn test_disabled_adaptive_tone_mapping_is_identity() {
         let mut agtm = DynamicMetadata {
-            hdr_reference_white: 203.0,
+            hdr_reference_white: DEFAULT_HDR_REFERENCE_WHITE,
             has_adaptive_tone_map_flag: false, // disabled
-            baseline_hdr_headroom_log2: 0.0,
-            gain_application_space_chromaticities: [
-                0.708, 0.292, 0.17, 0.797, 0.131, 0.046, 0.3127, 0.329,
-            ],
+            baseline_hdr_headroom_log2: DEFAULT_BASELINE_HDR_HEADROOM_LOG2,
+            gain_application_space_chromaticities: CHROMATICITIES_REC2020,
             ..Default::default()
         };
 
@@ -331,12 +332,10 @@ mod tests {
     #[gtest]
     fn test_linear_gain_rule_applies_expected_gain() {
         let mut agtm = DynamicMetadata {
-            hdr_reference_white: 203.0,
+            hdr_reference_white: DEFAULT_HDR_REFERENCE_WHITE,
             has_adaptive_tone_map_flag: true,
-            baseline_hdr_headroom_log2: 0.0,
-            gain_application_space_chromaticities: [
-                0.708, 0.292, 0.17, 0.797, 0.131, 0.046, 0.3127, 0.329,
-            ],
+            baseline_hdr_headroom_log2: DEFAULT_BASELINE_HDR_HEADROOM_LOG2,
+            gain_application_space_chromaticities: CHROMATICITIES_REC2020,
             ..Default::default()
         };
 
@@ -382,12 +381,10 @@ mod tests {
     #[gtest]
     fn test_buffer_length_must_be_multiple_of_three() {
         let agtm = DynamicMetadata {
-            hdr_reference_white: 203.0,
+            hdr_reference_white: DEFAULT_HDR_REFERENCE_WHITE,
             has_adaptive_tone_map_flag: true,
-            baseline_hdr_headroom_log2: 0.0,
-            gain_application_space_chromaticities: [
-                0.708, 0.292, 0.17, 0.797, 0.131, 0.046, 0.3127, 0.329,
-            ],
+            baseline_hdr_headroom_log2: DEFAULT_BASELINE_HDR_HEADROOM_LOG2,
+            gain_application_space_chromaticities: CHROMATICITIES_REC2020,
             ..Default::default()
         };
         let mapper = ToneMapper::new(&agtm, 0.0).unwrap();
@@ -398,12 +395,10 @@ mod tests {
     #[gtest]
     fn test_empty_buffer_succeeds() {
         let agtm = DynamicMetadata {
-            hdr_reference_white: 203.0,
+            hdr_reference_white: DEFAULT_HDR_REFERENCE_WHITE,
             has_adaptive_tone_map_flag: true,
-            baseline_hdr_headroom_log2: 0.0,
-            gain_application_space_chromaticities: [
-                0.708, 0.292, 0.17, 0.797, 0.131, 0.046, 0.3127, 0.329,
-            ],
+            baseline_hdr_headroom_log2: DEFAULT_BASELINE_HDR_HEADROOM_LOG2,
+            gain_application_space_chromaticities: CHROMATICITIES_REC2020,
             ..Default::default()
         };
         let mapper = ToneMapper::new(&agtm, 0.0).unwrap();
@@ -414,12 +409,10 @@ mod tests {
     #[gtest]
     fn test_zero_component_weight_shares_gain() {
         let mut agtm = DynamicMetadata {
-            hdr_reference_white: 203.0,
+            hdr_reference_white: DEFAULT_HDR_REFERENCE_WHITE,
             has_adaptive_tone_map_flag: true,
-            baseline_hdr_headroom_log2: 0.0,
-            gain_application_space_chromaticities: [
-                0.708, 0.292, 0.17, 0.797, 0.131, 0.046, 0.3127, 0.329,
-            ],
+            baseline_hdr_headroom_log2: DEFAULT_BASELINE_HDR_HEADROOM_LOG2,
+            gain_application_space_chromaticities: CHROMATICITIES_REC2020,
             ..Default::default()
         };
 
@@ -453,12 +446,10 @@ mod tests {
     #[gtest]
     fn test_hdr_highlight_inputs_larger_than_one() {
         let mut agtm = DynamicMetadata {
-            hdr_reference_white: 203.0,
+            hdr_reference_white: DEFAULT_HDR_REFERENCE_WHITE,
             has_adaptive_tone_map_flag: true,
             baseline_hdr_headroom_log2: 2.0,
-            gain_application_space_chromaticities: [
-                0.708, 0.292, 0.17, 0.797, 0.131, 0.046, 0.3127, 0.329,
-            ],
+            gain_application_space_chromaticities: CHROMATICITIES_REC2020,
             ..Default::default()
         };
 
@@ -496,12 +487,10 @@ mod tests {
     #[gtest]
     fn test_logarithmic_extrapolation_rolls_off_highlights() {
         let mut agtm = DynamicMetadata {
-            hdr_reference_white: 203.0,
+            hdr_reference_white: DEFAULT_HDR_REFERENCE_WHITE,
             has_adaptive_tone_map_flag: true,
-            baseline_hdr_headroom_log2: 0.0,
-            gain_application_space_chromaticities: [
-                0.708, 0.292, 0.17, 0.797, 0.131, 0.046, 0.3127, 0.329,
-            ],
+            baseline_hdr_headroom_log2: DEFAULT_BASELINE_HDR_HEADROOM_LOG2,
+            gain_application_space_chromaticities: CHROMATICITIES_REC2020,
             ..Default::default()
         };
 
@@ -531,12 +520,10 @@ mod tests {
     #[gtest]
     fn test_flat_extrapolation_below_leftmost_control_point() {
         let mut agtm = DynamicMetadata {
-            hdr_reference_white: 203.0,
+            hdr_reference_white: DEFAULT_HDR_REFERENCE_WHITE,
             has_adaptive_tone_map_flag: true,
-            baseline_hdr_headroom_log2: 0.0,
-            gain_application_space_chromaticities: [
-                0.708, 0.292, 0.17, 0.797, 0.131, 0.046, 0.3127, 0.329,
-            ],
+            baseline_hdr_headroom_log2: DEFAULT_BASELINE_HDR_HEADROOM_LOG2,
+            gain_application_space_chromaticities: CHROMATICITIES_REC2020,
             ..Default::default()
         };
 
@@ -565,12 +552,10 @@ mod tests {
     #[gtest]
     fn test_custom_slopes_when_use_pchip_slope_is_false() {
         let mut agtm = DynamicMetadata {
-            hdr_reference_white: 203.0,
+            hdr_reference_white: DEFAULT_HDR_REFERENCE_WHITE,
             has_adaptive_tone_map_flag: true,
-            baseline_hdr_headroom_log2: 0.0,
-            gain_application_space_chromaticities: [
-                0.708, 0.292, 0.17, 0.797, 0.131, 0.046, 0.3127, 0.329,
-            ],
+            baseline_hdr_headroom_log2: DEFAULT_BASELINE_HDR_HEADROOM_LOG2,
+            gain_application_space_chromaticities: CHROMATICITIES_REC2020,
             ..Default::default()
         };
 
@@ -605,12 +590,10 @@ mod tests {
     #[gtest]
     fn test_interpolation_between_two_alternate_rules() {
         let mut agtm = DynamicMetadata {
-            hdr_reference_white: 203.0,
+            hdr_reference_white: DEFAULT_HDR_REFERENCE_WHITE,
             has_adaptive_tone_map_flag: true,
-            baseline_hdr_headroom_log2: 0.0,
-            gain_application_space_chromaticities: [
-                0.708, 0.292, 0.17, 0.797, 0.131, 0.046, 0.3127, 0.329,
-            ],
+            baseline_hdr_headroom_log2: DEFAULT_BASELINE_HDR_HEADROOM_LOG2,
+            gain_application_space_chromaticities: CHROMATICITIES_REC2020,
             ..Default::default()
         };
 
@@ -649,12 +632,10 @@ mod tests {
         // Baseline headroom = 2.0 (e.g. 800 nits master).
         // Candidate headroom order will be: Rule A (0.0), Baseline (2.0), Rule B (4.0).
         let mut agtm = DynamicMetadata {
-            hdr_reference_white: 203.0,
+            hdr_reference_white: DEFAULT_HDR_REFERENCE_WHITE,
             has_adaptive_tone_map_flag: true,
             baseline_hdr_headroom_log2: 2.0,
-            gain_application_space_chromaticities: [
-                0.708, 0.292, 0.17, 0.797, 0.131, 0.046, 0.3127, 0.329,
-            ],
+            gain_application_space_chromaticities: CHROMATICITIES_REC2020,
             ..Default::default()
         };
 
@@ -696,12 +677,10 @@ mod tests {
     #[gtest]
     fn test_target_headroom_beyond_extremes_clamping() {
         let mut agtm = DynamicMetadata {
-            hdr_reference_white: 203.0,
+            hdr_reference_white: DEFAULT_HDR_REFERENCE_WHITE,
             has_adaptive_tone_map_flag: true,
             baseline_hdr_headroom_log2: 1.0,
-            gain_application_space_chromaticities: [
-                0.708, 0.292, 0.17, 0.797, 0.131, 0.046, 0.3127, 0.329,
-            ],
+            gain_application_space_chromaticities: CHROMATICITIES_REC2020,
             ..Default::default()
         };
 
@@ -729,13 +708,11 @@ mod tests {
     #[gtest]
     fn test_reference_white_tone_mapping_rwtm() {
         let agtm = DynamicMetadata {
-            hdr_reference_white: 203.0,
+            hdr_reference_white: DEFAULT_HDR_REFERENCE_WHITE,
             has_adaptive_tone_map_flag: true,
             use_reference_white_tone_mapping_flag: true,
             baseline_hdr_headroom_log2: 2.0,
-            gain_application_space_chromaticities: [
-                0.708, 0.292, 0.17, 0.797, 0.131, 0.046, 0.3127, 0.329,
-            ],
+            gain_application_space_chromaticities: CHROMATICITIES_REC2020,
             rules: vec![],
         };
 

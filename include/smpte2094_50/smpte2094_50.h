@@ -26,6 +26,11 @@ namespace smpte2094_50 {
 
 // A 2D point with optional slope.
 struct ControlPoint {
+  static constexpr float kMinX = 0.0f;
+  static constexpr float kMaxX = 64.0f;
+  static constexpr float kMinY = -6.0f;
+  static constexpr float kMaxY = 6.0f;
+
   float x;  // in [0., 64.]
   float y;  // in [-6., 6.]
   // Used if use_pchip_slope is false.
@@ -42,6 +47,8 @@ struct ComponentMix {
 
 // Alternative tone mapping rule.
 struct ToneMappingRule {
+  static constexpr int kMaxCurveSize = 32;
+
   float alternate_hdr_headroom_log2;  // in [0., 6.]
   std::vector<ControlPoint> curve;    // up to 32 points.
   bool use_pchip_slope;               // if false, curve[i].theta is used.
@@ -53,6 +60,11 @@ struct DynamicMetadata {
   static constexpr int kApplicationVersion = 0;
   static constexpr int kMinimumApplicationVersion = 0;
   static constexpr int kDefaultHdrReferenceWhite = 203;
+  static constexpr float kMaxHdrReferenceWhite = 10000.0f;
+  static constexpr float kDefaultBaselineHdrHeadroomLog2 = 0.0f;
+  static constexpr float kMinHdrHeadroomLog2 = 0.0f;
+  static constexpr float kMaxHdrHeadroomLog2 = 6.0f;
+  static constexpr int kMaxRulesSize = 4;
   static constexpr std::array<float, 8> kChromaticitiesSrgb = {
       0.64f, 0.33f, 0.3f,    0.6f,
       0.15f, 0.06f, 0.3127f, 0.329f};  // Rec. 709 (sRGB)
@@ -71,7 +83,7 @@ struct DynamicMetadata {
   // information, and fields below are unused.
   bool has_adaptive_tone_map_flag = true;
   // HDR headroom of the baseline image. Valid range is [0., 6.].
-  float baseline_hdr_headroom_log2 = 0.0f;
+  float baseline_hdr_headroom_log2 = kDefaultBaselineHdrHeadroomLog2;
   // If true, the tone mapping method used is the Reference White Tone Mapping
   // operator (RWTM). The fields below should be unset and/or filled with the
   // RWTM values, see PopulateUsingRwtm().

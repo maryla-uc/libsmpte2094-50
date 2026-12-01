@@ -1136,30 +1136,79 @@ impl<'a> BitReader<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use googletest::prelude::*;
+
+    pub(crate) fn make_metadata(baseline: f32, rules: Vec<ToneMappingRule>) -> DynamicMetadata {
+        DynamicMetadata {
+            has_adaptive_tone_map_flag: true,
+            hdr_reference_white: DEFAULT_HDR_REFERENCE_WHITE,
+            baseline_hdr_headroom_log2: baseline,
+            gain_application_space_chromaticities: CHROMATICITIES_REC2020,
+            rules,
+            ..Default::default()
+        }
+    }
+
+    fn make_rule(alt_headroom: f32, pts: &[(f32, f32)]) -> ToneMappingRule {
+        ToneMappingRule {
+            alternate_hdr_headroom_log2: alt_headroom,
+            mix: ComponentMix { max: 1.0, ..Default::default() },
+            curve: pts.iter().map(|&(x, y)| ControlPoint { x, y, m: 0.0 }).collect(),
+            use_pchip_slope: true,
+        }
+    }
+
+    fn encode_raw_stream(
+        baseline_scaled: u16,
+        has_common_curve: bool,
+        rules: &[(u16, &[u16], &[u16])],
+    ) -> Vec<u8> {
+        let mut writer = BitWriter::new();
+        writer.write(0, 8); // application_version, minimum_application_version, reserved
+        writer.write_bit(false); // has_custom_hdr_reference_white_flag
+        writer.write_bit(true); // has_adaptive_tone_map_flag
+        writer.write(0, 6); // reserved
+        writer.write(baseline_scaled, 16);
+        writer.write_bit(false); // use_reference_white_tone_mapping_flag
+        writer.write(rules.len() as u16, 3);
+        writer.write(2, 2); // Rec. 2020 chromaticities
+        writer.write_bit(false); // has_common_mix_params_flag
+        writer.write_bit(has_common_curve);
+        for (a, &(alt_scaled, xs, ys)) in rules.iter().enumerate() {
+            writer.write(alt_scaled, 16);
+            writer.write(0, 2); // component_mixing_type = 0 (maxRGB)
+            writer.write(0, 6);
+            if a == 0 || !has_common_curve {
+                writer.write((xs.len() - 1) as u16, 5);
+                writer.write_bit(true); // use_pchip_slope
+                writer.write(0, 2);
+                for &x in xs {
+                    writer.write(x, 16);
+                }
+            }
+            for &y in ys {
+                writer.write(y, 16);
+            }
+        }
+        writer.get_data()
+    }
 
     #[gtest]
     fn test_valid_metadata() {
         let metadata = DynamicMetadata {
-            has_adaptive_tone_map_flag: true,
             hdr_reference_white: 1000.0,
-            baseline_hdr_headroom_log2: 2.0,
             gain_application_space_chromaticities: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.3, 0.3],
-            ..Default::default()
+            ..make_metadata(2.0, vec![])
         };
         expect_true!(metadata.is_valid());
     }
 
     #[gtest]
     fn test_invalid_reference_white() {
-        let mut metadata = DynamicMetadata {
-            hdr_reference_white: 0.0,
-            baseline_hdr_headroom_log2: 2.0,
-            gain_application_space_chromaticities: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.3, 0.3],
-            ..Default::default()
-        };
+        let mut metadata =
+            DynamicMetadata { has_adaptive_tone_map_flag: false, ..make_metadata(2.0, vec![]) };
         for invalid in [
             0.0,
             0.05,
@@ -1178,72 +1227,29 @@ mod tests {
     #[gtest]
     fn test_white_point_outside() {
         let metadata = DynamicMetadata {
-            has_adaptive_tone_map_flag: true,
-            hdr_reference_white: 1000.0,
-            baseline_hdr_headroom_log2: 2.0,
             gain_application_space_chromaticities: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.6, 0.6],
-            ..Default::default()
+            ..make_metadata(2.0, vec![])
         };
         expect_false!(metadata.is_valid());
     }
 
     #[gtest]
     fn test_tone_mapping_rule_invalid_curve_x_order() {
-        let rule = ToneMappingRule {
-            alternate_hdr_headroom_log2: 1.0,
-            curve: vec![
-                ControlPoint { x: 2.0, y: 1.0, m: 0.0 },
-                ControlPoint { x: 1.0, y: 2.0, m: 0.0 }, // x decreases
-            ],
-            ..Default::default()
-        };
-        expect_false!(rule.is_valid());
+        // x decreases
+        expect_false!(make_rule(1.0, &[(2.0, 1.0), (1.0, 2.0)]).is_valid());
     }
 
     #[gtest]
     fn test_tone_mapping_rule_invalid_curve_same_x_different_y() {
-        let rule = ToneMappingRule {
-            alternate_hdr_headroom_log2: 1.0,
-            mix: ComponentMix { max: 1.0, ..Default::default() },
-            curve: vec![
-                ControlPoint { x: 1.0, y: 1.0, m: 0.0 },
-                ControlPoint { x: 1.0, y: 2.0, m: 0.0 }, // Same x, different y
-            ],
-            ..Default::default()
-        };
-        expect_false!(rule.is_valid());
-
+        // Same x, different y
+        expect_false!(make_rule(1.0, &[(1.0, 1.0), (1.0, 2.0)]).is_valid());
         // Same x, opposite-sign y with equal magnitude.
-        let opposite_sign = ToneMappingRule {
-            alternate_hdr_headroom_log2: 1.0,
-            mix: ComponentMix { max: 1.0, ..Default::default() },
-            curve: vec![
-                ControlPoint { x: 1.0, y: -1.0, m: 0.0 },
-                ControlPoint { x: 1.0, y: 1.0, m: 0.0 },
-            ],
-            ..Default::default()
-        };
-        expect_false!(opposite_sign.is_valid());
+        expect_false!(make_rule(1.0, &[(1.0, -1.0), (1.0, 1.0)]).is_valid());
     }
 
     #[gtest]
     fn test_gain_curve_sign_should_constraint() {
-        let mut metadata = DynamicMetadata {
-            has_adaptive_tone_map_flag: true,
-            hdr_reference_white: 1000.0,
-            baseline_hdr_headroom_log2: 2.0,
-            gain_application_space_chromaticities: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.3, 0.3],
-            ..Default::default()
-        };
-
-        let rule = ToneMappingRule {
-            alternate_hdr_headroom_log2: 3.0,
-            mix: ComponentMix { max: 1.0, ..Default::default() },
-            curve: vec![ControlPoint { x: 1.0, y: -0.1, m: 0.0 }],
-            ..Default::default()
-        };
-        metadata.rules.push(rule);
-
+        let metadata = make_metadata(2.0, vec![make_rule(3.0, &[(1.0, -0.1)])]);
         expect_false!(metadata.is_valid());
     }
 
@@ -1252,32 +1258,17 @@ mod tests {
         // baseline = 2.0 -> encoded = 20000
         // alt = 2.000001 -> encoded = 20000
         // They should be considered equal and thus invalid.
-        let mut metadata = DynamicMetadata {
-            has_adaptive_tone_map_flag: true,
-            hdr_reference_white: 1000.0,
-            baseline_hdr_headroom_log2: 2.0,
-            gain_application_space_chromaticities: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.3, 0.3],
-            ..Default::default()
-        };
-        metadata.rules.push(ToneMappingRule {
-            alternate_hdr_headroom_log2: 2.000001,
-            mix: ComponentMix { max: 1.0, ..Default::default() },
-            curve: vec![ControlPoint { x: 1.0, y: 0.0, m: 0.0 }],
-            use_pchip_slope: true,
-        });
+        let metadata = make_metadata(2.0, vec![make_rule(2.000001, &[(1.0, 0.0)])]);
         expect_false!(metadata.is_valid());
         expect_true!(metadata.to_st2094_50().is_err());
     }
 
     #[gtest]
     fn test_gain_application_space_chromaticities_presets() {
-        for (expected_mode, chrom) in GAIN_APPLICATION_SPACE_CHROMATICITIES.iter().enumerate() {
+        for (expected_mode, &chrom) in GAIN_APPLICATION_SPACE_CHROMATICITIES.iter().enumerate() {
             let metadata = DynamicMetadata {
-                has_adaptive_tone_map_flag: true,
-                hdr_reference_white: DEFAULT_HDR_REFERENCE_WHITE,
-                baseline_hdr_headroom_log2: 2.0,
-                gain_application_space_chromaticities: *chrom,
-                ..Default::default()
+                gain_application_space_chromaticities: chrom,
+                ..make_metadata(2.0, vec![])
             };
             expect_true!(metadata.is_valid());
             expect_eq!(metadata.gain_application_space_chromaticities_mode(), expected_mode as i32);
@@ -1288,24 +1279,13 @@ mod tests {
     fn test_tone_mapping_rule_non_finite_slopes() {
         for bad_slope in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             let mut rule = ToneMappingRule {
-                alternate_hdr_headroom_log2: 3.0,
-                mix: ComponentMix { max: 1.0, ..Default::default() },
-                curve: vec![
-                    ControlPoint { x: 0.0, y: 0.0, m: 0.0 },
-                    ControlPoint { x: 1.0, y: 0.5, m: bad_slope },
-                ],
                 use_pchip_slope: false,
+                ..make_rule(3.0, &[(0.0, 0.0), (1.0, 0.5)])
             };
+            rule.curve[1].m = bad_slope;
             expect_false!(rule.is_valid());
 
-            let mut metadata = DynamicMetadata {
-                has_adaptive_tone_map_flag: true,
-                hdr_reference_white: DEFAULT_HDR_REFERENCE_WHITE,
-                baseline_hdr_headroom_log2: 2.0,
-                gain_application_space_chromaticities: CHROMATICITIES_REC2020,
-                rules: vec![rule.clone()],
-                ..Default::default()
-            };
+            let mut metadata = make_metadata(2.0, vec![rule.clone()]);
             expect_false!(metadata.is_valid());
             expect_true!(metadata.to_st2094_50().is_err());
 
@@ -1320,21 +1300,14 @@ mod tests {
 
     #[gtest]
     fn test_to_st2094_50_rejects_non_finite_fields() {
-        let valid_metadata = || DynamicMetadata {
-            has_adaptive_tone_map_flag: true,
-            hdr_reference_white: DEFAULT_HDR_REFERENCE_WHITE,
-            baseline_hdr_headroom_log2: 2.0,
-            gain_application_space_chromaticities: CHROMATICITIES_REC2020,
-            rules: vec![ToneMappingRule {
-                alternate_hdr_headroom_log2: 3.0,
-                mix: ComponentMix { max: 1.0, ..Default::default() },
-                curve: vec![
-                    ControlPoint { x: 0.0, y: 0.0, m: 0.5 },
-                    ControlPoint { x: 1.0, y: 0.5, m: 0.5 },
-                ],
+        let valid_metadata = || {
+            let mut rule = ToneMappingRule {
                 use_pchip_slope: false,
-            }],
-            ..Default::default()
+                ..make_rule(3.0, &[(0.0, 0.0), (1.0, 0.5)])
+            };
+            rule.curve[0].m = 0.5;
+            rule.curve[1].m = 0.5;
+            make_metadata(2.0, vec![rule])
         };
 
         for non_finite in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
@@ -1349,12 +1322,7 @@ mod tests {
             expect_true!(m.to_st2094_50().is_err());
 
             let mut m = valid_metadata();
-            m.rules[0].mix = ComponentMix {
-                rgb: [non_finite, non_finite, non_finite],
-                max: 0.5,
-                min: 0.0,
-                component: 0.0,
-            };
+            m.rules[0].mix = ComponentMix { rgb: [non_finite; 3], max: 0.5, ..Default::default() };
             expect_false!(m.is_valid());
             expect_true!(m.to_st2094_50().is_err());
 
@@ -1373,19 +1341,10 @@ mod tests {
     /// Returns the mix of the first rule after serializing and deserializing a single-rule metadata
     /// using `mix`.
     fn mix_round_trip(mix: ComponentMix) -> ComponentMix {
-        let metadata = DynamicMetadata {
-            hdr_reference_white: DEFAULT_HDR_REFERENCE_WHITE,
-            has_adaptive_tone_map_flag: true,
-            baseline_hdr_headroom_log2: DEFAULT_BASELINE_HDR_HEADROOM_LOG2,
-            gain_application_space_chromaticities: CHROMATICITIES_REC2020,
-            rules: vec![ToneMappingRule {
-                alternate_hdr_headroom_log2: 1.0,
-                curve: vec![ControlPoint { x: 1.0, y: 0.5, m: 0.0 }],
-                use_pchip_slope: true,
-                mix,
-            }],
-            ..Default::default()
-        };
+        let metadata = make_metadata(
+            DEFAULT_BASELINE_HDR_HEADROOM_LOG2,
+            vec![ToneMappingRule { mix, ..make_rule(1.0, &[(1.0, 0.5)]) }],
+        );
         let data = metadata.to_st2094_50().unwrap();
         DynamicMetadata::from_st2094_50(&data).unwrap().rules[0].mix
     }
@@ -1464,43 +1423,34 @@ mod tests {
 
     #[gtest]
     fn test_to_st2094_50_rejects_unordered_and_baseline_headrooms() {
-        let make_rule = |alt_headroom: f32, y: f32| ToneMappingRule {
-            alternate_hdr_headroom_log2: alt_headroom,
-            mix: ComponentMix { max: 1.0, ..Default::default() },
-            curve: vec![ControlPoint { x: 1.0, y, m: 0.0 }],
-            use_pchip_slope: true,
-        };
-        let make_metadata = |baseline: f32, rules: Vec<ToneMappingRule>| DynamicMetadata {
-            hdr_reference_white: DEFAULT_HDR_REFERENCE_WHITE,
-            has_adaptive_tone_map_flag: true,
-            baseline_hdr_headroom_log2: baseline,
-            gain_application_space_chromaticities: CHROMATICITIES_REC2020,
-            rules,
-            ..Default::default()
-        };
-
-        // Decreasing alternate headrooms (1.5 then 0.0).
-        let decreasing = make_metadata(3.0, vec![make_rule(1.5, -0.5), make_rule(0.0, -1.0)]);
-        expect_false!(decreasing.is_valid());
-        expect_true!(decreasing.to_st2094_50().is_err());
-
-        // Equal alternate headrooms (exact and via encoding precision rounding).
-        let duplicate = make_metadata(3.0, vec![make_rule(1.0, -0.5), make_rule(1.0, -0.5)]);
-        expect_false!(duplicate.is_valid());
-        expect_true!(duplicate.to_st2094_50().is_err());
-
-        let rounded_duplicate =
-            make_metadata(3.0, vec![make_rule(1.0, -0.5), make_rule(1.00001, -0.5)]);
-        expect_false!(rounded_duplicate.is_valid());
-        expect_true!(rounded_duplicate.to_st2094_50().is_err());
-
-        // Alternate headroom equal to baseline.
-        let equals_baseline = make_metadata(2.0, vec![make_rule(2.0, 0.0)]);
-        expect_false!(equals_baseline.is_valid());
-        expect_true!(equals_baseline.to_st2094_50().is_err());
+        let invalid_cases = [
+            // Decreasing alternate headrooms (1.5 then 0.0).
+            make_metadata(
+                3.0,
+                vec![make_rule(1.5, &[(1.0, -0.5)]), make_rule(0.0, &[(1.0, -1.0)])],
+            ),
+            // Equal alternate headrooms (exact and via encoding precision rounding).
+            make_metadata(
+                3.0,
+                vec![make_rule(1.0, &[(1.0, -0.5)]), make_rule(1.0, &[(1.0, -0.5)])],
+            ),
+            make_metadata(
+                3.0,
+                vec![make_rule(1.0, &[(1.0, -0.5)]), make_rule(1.00001, &[(1.0, -0.5)])],
+            ),
+            // Alternate headroom equal to baseline.
+            make_metadata(2.0, vec![make_rule(2.0, &[(1.0, 0.0)])]),
+        ];
+        for metadata in &invalid_cases {
+            expect_false!(metadata.is_valid());
+            expect_true!(metadata.to_st2094_50().is_err());
+        }
 
         // Valid strictly increasing alternate headrooms serialize and round-trip cleanly.
-        let increasing = make_metadata(3.0, vec![make_rule(0.0, -1.0), make_rule(1.5, -0.5)]);
+        let increasing = make_metadata(
+            3.0,
+            vec![make_rule(0.0, &[(1.0, -1.0)]), make_rule(1.5, &[(1.0, -0.5)])],
+        );
         expect_true!(increasing.is_valid());
         let data = increasing.to_st2094_50().unwrap();
         let decoded = DynamicMetadata::from_st2094_50(&data).unwrap();
@@ -1509,40 +1459,26 @@ mod tests {
 
     #[gtest]
     fn test_from_st2094_50_rejects_unordered_and_baseline_headrooms() {
-        let make_stream = |baseline_scaled: u16, alt_headrooms_scaled: &[u16]| -> Vec<u8> {
-            let mut writer = BitWriter::new();
-            writer.write(0, 8); // application_version, minimum_application_version, reserved
-            writer.write_bit(false); // has_custom_hdr_reference_white_flag
-            writer.write_bit(true); // has_adaptive_tone_map_flag
-            writer.write(0, 6); // reserved
-            writer.write(baseline_scaled, 16);
-            writer.write_bit(false); // use_reference_white_tone_mapping_flag
-            writer.write(alt_headrooms_scaled.len() as u16, 3);
-            writer.write(2, 2); // Rec. 2020 chromaticities
-            writer.write_bit(false); // has_common_mix_params_flag
-            writer.write_bit(false); // has_common_curve_params_flag
-            for &alt in alt_headrooms_scaled {
-                writer.write(alt, 16);
-                writer.write(0, 2); // component_mixing_type = 0 (maxRGB)
-                writer.write(0, 6);
-                writer.write(0, 5); // 1 control point
-                writer.write_bit(true); // use_pchip_slope
-                writer.write(0, 2);
-                writer.write(1000, 16); // x = 1.0
-                writer.write(5000, 16); // |y| = 0.5
-            }
-            writer.get_data()
+        let make_stream = |baseline_scaled: u16, alts: &[u16]| {
+            let rules: Vec<_> =
+                alts.iter().map(|&alt| (alt, &[1000u16][..], &[5000u16][..])).collect();
+            encode_raw_stream(baseline_scaled, false, &rules)
         };
 
-        // Decreasing alternate headrooms (1.5 then 0.0).
-        expect_true!(DynamicMetadata::from_st2094_50(&make_stream(30000, &[15000, 0])).is_err());
-        // Duplicate alternate headrooms (1.5 then 1.5).
-        expect_true!(DynamicMetadata::from_st2094_50(&make_stream(30000, &[15000, 15000])).is_err());
-        // Alternate headroom equal to baseline (2.0).
-        expect_true!(DynamicMetadata::from_st2094_50(&make_stream(20000, &[20000])).is_err());
-        // Out-of-range values that clamp to the same 6.0 ceiling.
-        expect_true!(DynamicMetadata::from_st2094_50(&make_stream(65000, &[60000])).is_err());
-        expect_true!(DynamicMetadata::from_st2094_50(&make_stream(20000, &[61000, 62000])).is_err());
+        for (baseline, alts) in [
+            // Decreasing alternate headrooms (1.5 then 0.0).
+            (30000, &[15000, 0][..]),
+            // Duplicate alternate headrooms (1.5 then 1.5).
+            (30000, &[15000, 15000][..]),
+            // Alternate headroom equal to baseline (2.0).
+            (20000, &[20000][..]),
+            // Out-of-range values that clamp to the same 6.0 ceiling.
+            (65000, &[60000][..]),
+            (20000, &[61000, 62000][..]),
+        ] {
+            expect_true!(DynamicMetadata::from_st2094_50(&make_stream(baseline, alts)).is_err());
+        }
+
         // Strictly increasing alternate headrooms succeed and are valid.
         let valid = DynamicMetadata::from_st2094_50(&make_stream(30000, &[0, 15000])).unwrap();
         expect_true!(valid.is_valid());
@@ -1550,73 +1486,43 @@ mod tests {
 
     #[gtest]
     fn test_to_st2094_50_rejects_zero_mix() {
-        let metadata = DynamicMetadata {
-            hdr_reference_white: DEFAULT_HDR_REFERENCE_WHITE,
-            has_adaptive_tone_map_flag: true,
-            baseline_hdr_headroom_log2: DEFAULT_BASELINE_HDR_HEADROOM_LOG2,
-            gain_application_space_chromaticities: CHROMATICITIES_REC2020,
-            rules: vec![ToneMappingRule {
-                alternate_hdr_headroom_log2: 1.0,
-                curve: vec![ControlPoint { x: 1.0, y: 0.5, m: 0.0 }],
-                use_pchip_slope: true,
-                mix: ComponentMix::default(),
-            }],
-            ..Default::default()
-        };
+        let metadata = make_metadata(
+            DEFAULT_BASELINE_HDR_HEADROOM_LOG2,
+            vec![ToneMappingRule { mix: ComponentMix::default(), ..make_rule(1.0, &[(1.0, 0.5)]) }],
+        );
         expect_false!(metadata.is_valid());
         expect_true!(metadata.to_st2094_50().is_err());
     }
 
     #[gtest]
     fn test_to_st2094_50_rejects_invalid_curve_points() {
-        let make_metadata = |rules: Vec<ToneMappingRule>| DynamicMetadata {
-            hdr_reference_white: DEFAULT_HDR_REFERENCE_WHITE,
-            has_adaptive_tone_map_flag: true,
-            baseline_hdr_headroom_log2: 3.0,
-            gain_application_space_chromaticities: CHROMATICITIES_REC2020,
-            rules,
-            ..Default::default()
-        };
-        let make_rule = |alt_headroom: f32, pts: &[(f32, f32)]| ToneMappingRule {
-            alternate_hdr_headroom_log2: alt_headroom,
-            mix: ComponentMix { max: 1.0, ..Default::default() },
-            curve: pts.iter().map(|&(x, y)| ControlPoint { x, y, m: 0.0 }).collect(),
-            use_pchip_slope: true,
-        };
-
-        // Decreasing x.
-        let decreasing_x = make_metadata(vec![make_rule(1.0, &[(2.0, -0.5), (1.0, -0.5)])]);
-        expect_false!(decreasing_x.is_valid());
-        expect_true!(decreasing_x.to_st2094_50().is_err());
-
-        // Slightly decreasing x that rounds to the same encoded value.
-        let slightly_decreasing_x =
-            make_metadata(vec![make_rule(1.0, &[(1.0001, -0.5), (1.0, -0.5)])]);
-        expect_false!(slightly_decreasing_x.is_valid());
-        expect_true!(slightly_decreasing_x.to_st2094_50().is_err());
-
-        // Equal x with different y.
-        let same_x_diff_y = make_metadata(vec![make_rule(1.0, &[(1.0, -0.5), (1.0, -0.6)])]);
-        expect_false!(same_x_diff_y.is_valid());
-        expect_true!(same_x_diff_y.to_st2094_50().is_err());
-
-        // Distinct float x that round to the same encoded x, with different y.
-        let rounded_same_x_diff_y =
-            make_metadata(vec![make_rule(1.0, &[(1.0, -0.5), (1.0001, -0.6)])]);
-        expect_false!(rounded_same_x_diff_y.is_valid());
-        expect_true!(rounded_same_x_diff_y.to_st2094_50().is_err());
-
-        // Shared x across rules (has_common_curve_params_flag = true) where rule 1 violates
-        // equal-x => equal-y even though rule 0 is valid.
-        let shared_x_rule1_invalid = make_metadata(vec![
-            make_rule(0.0, &[(1.0, -0.5), (1.0, -0.5)]),
-            make_rule(1.5, &[(1.0, -0.5), (1.0, -0.6)]),
-        ]);
-        expect_false!(shared_x_rule1_invalid.is_valid());
-        expect_true!(shared_x_rule1_invalid.to_st2094_50().is_err());
+        let invalid_cases = [
+            // Decreasing x.
+            make_metadata(3.0, vec![make_rule(1.0, &[(2.0, -0.5), (1.0, -0.5)])]),
+            // Slightly decreasing x that rounds to the same encoded value.
+            make_metadata(3.0, vec![make_rule(1.0, &[(1.0001, -0.5), (1.0, -0.5)])]),
+            // Equal x with different y.
+            make_metadata(3.0, vec![make_rule(1.0, &[(1.0, -0.5), (1.0, -0.6)])]),
+            // Distinct float x that round to the same encoded x, with different y.
+            make_metadata(3.0, vec![make_rule(1.0, &[(1.0, -0.5), (1.0001, -0.6)])]),
+            // Shared x across rules (has_common_curve_params_flag = true) where rule 1 violates
+            // equal-x => equal-y even though rule 0 is valid.
+            make_metadata(
+                3.0,
+                vec![
+                    make_rule(0.0, &[(1.0, -0.5), (1.0, -0.5)]),
+                    make_rule(1.5, &[(1.0, -0.5), (1.0, -0.6)]),
+                ],
+            ),
+        ];
+        for metadata in &invalid_cases {
+            expect_false!(metadata.is_valid());
+            expect_true!(metadata.to_st2094_50().is_err());
+        }
 
         // Duplicate encoded x with equal encoded y is valid and round-trips cleanly.
-        let same_x_same_y = make_metadata(vec![make_rule(1.0, &[(1.0, -0.5), (1.0001, -0.50001)])]);
+        let same_x_same_y =
+            make_metadata(3.0, vec![make_rule(1.0, &[(1.0, -0.5), (1.0001, -0.50001)])]);
         expect_true!(same_x_same_y.is_valid());
         let data = same_x_same_y.to_st2094_50().unwrap();
         let decoded = DynamicMetadata::from_st2094_50(&data).unwrap();
@@ -1625,68 +1531,27 @@ mod tests {
 
     #[gtest]
     fn test_from_st2094_50_rejects_invalid_curve_points() {
-        let make_stream = |has_common_curve: bool, rules: &[(u16, &[u16], &[u16])]| -> Vec<u8> {
-            let mut writer = BitWriter::new();
-            writer.write(0, 8); // application_version, minimum_application_version, reserved
-            writer.write_bit(false); // has_custom_hdr_reference_white_flag
-            writer.write_bit(true); // has_adaptive_tone_map_flag
-            writer.write(0, 6); // reserved
-            writer.write(30000, 16); // baseline = 3.0
-            writer.write_bit(false); // use_reference_white_tone_mapping_flag
-            writer.write(rules.len() as u16, 3);
-            writer.write(2, 2); // Rec. 2020 chromaticities
-            writer.write_bit(false); // has_common_mix_params_flag
-            writer.write_bit(has_common_curve);
-            for (a, &(alt_scaled, xs, ys)) in rules.iter().enumerate() {
-                writer.write(alt_scaled, 16);
-                writer.write(0, 2); // component_mixing_type = 0 (maxRGB)
-                writer.write(0, 6);
-                if a == 0 || !has_common_curve {
-                    writer.write((xs.len() - 1) as u16, 5);
-                    writer.write_bit(true); // use_pchip_slope
-                    writer.write(0, 2);
-                    for &x in xs {
-                        writer.write(x, 16);
-                    }
-                }
-                for &y in ys {
-                    writer.write(y, 16);
-                }
-            }
-            writer.get_data()
-        };
-
-        // Decreasing x.
-        expect_true!(DynamicMetadata::from_st2094_50(&make_stream(
-            false,
-            &[(10000, &[2000, 1000], &[5000, 5000])],
-        ))
-        .is_err());
-
-        // Equal x with different y.
-        expect_true!(DynamicMetadata::from_st2094_50(&make_stream(
-            false,
-            &[(10000, &[1000, 1000], &[5000, 6000])],
-        ))
-        .is_err());
-
-        // Out-of-range x values that clamp to 64000, with different y.
-        expect_true!(DynamicMetadata::from_st2094_50(&make_stream(
-            false,
-            &[(10000, &[64500, 65000], &[5000, 6000])],
-        ))
-        .is_err());
-
-        // Shared curve x (has_common_curve_params_flag = true) where rule 1 has differing y
-        // at duplicate x.
-        expect_true!(DynamicMetadata::from_st2094_50(&make_stream(
-            true,
-            &[(0, &[1000, 1000], &[5000, 5000]), (15000, &[1000, 1000], &[5000, 6000]),],
-        ))
-        .is_err());
+        let invalid_streams = [
+            // Decreasing x.
+            encode_raw_stream(30000, false, &[(10000, &[2000, 1000], &[5000, 5000])]),
+            // Equal x with different y.
+            encode_raw_stream(30000, false, &[(10000, &[1000, 1000], &[5000, 6000])]),
+            // Out-of-range x values that clamp to 64000, with different y.
+            encode_raw_stream(30000, false, &[(10000, &[64500, 65000], &[5000, 6000])]),
+            // Shared curve x (has_common_curve_params_flag = true) where rule 1 has differing y.
+            encode_raw_stream(
+                30000,
+                true,
+                &[(0, &[1000, 1000], &[5000, 5000]), (15000, &[1000, 1000], &[5000, 6000])],
+            ),
+        ];
+        for stream in &invalid_streams {
+            expect_true!(DynamicMetadata::from_st2094_50(stream).is_err());
+        }
 
         // Equal x with equal clamped y (both 61000 and 62000 clamp to 60000) succeeds and is valid.
-        let valid = DynamicMetadata::from_st2094_50(&make_stream(
+        let valid = DynamicMetadata::from_st2094_50(&encode_raw_stream(
+            30000,
             false,
             &[(10000, &[1000, 1000], &[61000, 62000])],
         ))

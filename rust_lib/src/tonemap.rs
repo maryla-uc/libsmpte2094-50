@@ -238,34 +238,43 @@ impl ToneMapper {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::tests::make_metadata;
     use crate::utils::{
-        ControlPoint, ToneMappingRule, CHROMATICITIES_REC2020, DEFAULT_BASELINE_HDR_HEADROOM_LOG2,
+        ControlPoint, ToneMappingRule, DEFAULT_BASELINE_HDR_HEADROOM_LOG2,
         DEFAULT_HDR_REFERENCE_WHITE,
     };
     use googletest::prelude::*;
 
     const EPSILON: f32 = 1e-4;
 
+    fn make_component_rule(alt_headroom: f32, pts: &[(f32, f32)]) -> ToneMappingRule {
+        ToneMappingRule {
+            alternate_hdr_headroom_log2: alt_headroom,
+            use_pchip_slope: true,
+            mix: ComponentMix { component: 1.0, ..Default::default() },
+            curve: pts.iter().map(|&(x, y)| ControlPoint { x, y, m: 0.0 }).collect(),
+        }
+    }
+
+    fn const_gain_rule(alt_headroom: f32, gain: f32) -> ToneMappingRule {
+        make_component_rule(alt_headroom, &[(0.0, gain), (64.0, gain)])
+    }
+
     #[gtest]
     fn test_component_mixing_preserves_neutral_gray() {
         let mix = ComponentMix { rgb: [0.2, 0.7, 0.1], max: 0.5, min: 0.1, component: 0.1 };
         // By definition in Section 6.4.1, component mixing on neutral gray values is identity.
-        let gray_sub = [0.42, 0.42, 0.42];
-        let mixed_sub = evaluate_component_mixing(&mix, gray_sub);
-        assert!((mixed_sub[0] - 0.42).abs() < EPSILON);
-        assert!((mixed_sub[1] - 0.42).abs() < EPSILON);
-        assert!((mixed_sub[2] - 0.42).abs() < EPSILON);
-
-        let gray_hdr = [2.5, 2.5, 2.5];
-        let mixed_hdr = evaluate_component_mixing(&mix, gray_hdr);
-        assert!((mixed_hdr[0] - 2.5).abs() < EPSILON);
-        assert!((mixed_hdr[1] - 2.5).abs() < EPSILON);
-        assert!((mixed_hdr[2] - 2.5).abs() < EPSILON);
+        for gray in [0.42, 2.5] {
+            let mixed = evaluate_component_mixing(&mix, [gray; 3]);
+            for c in mixed {
+                assert!((c - gray).abs() < EPSILON);
+            }
+        }
     }
 
     #[gtest]
     fn test_component_mixing_with_component_weight() {
-        let mix = ComponentMix { rgb: [0.3, 0.6, 0.1], max: 0.0, min: 0.0, component: 0.5 };
+        let mix = ComponentMix { rgb: [0.3, 0.6, 0.1], component: 0.5, ..Default::default() };
         // For c = [1.0, 0.0, 0.0]:
         // luma = 0.3 * 1.0 = 0.3
         // base = 0.3
@@ -273,8 +282,7 @@ mod tests {
         // m[0] = (0.3 + 0.5 * 1.0) / 1.5 = 0.8 / 1.5 ≈ 0.53333336
         // m[1] = (0.3 + 0.5 * 0.0) / 1.5 = 0.3 / 1.5 = 0.2
         // m[2] = (0.3 + 0.5 * 0.0) / 1.5 = 0.3 / 1.5 = 0.2
-        let c = [1.0, 0.0, 0.0];
-        let m = evaluate_component_mixing(&mix, c);
+        let m = evaluate_component_mixing(&mix, [1.0, 0.0, 0.0]);
         assert!((m[0] - 0.8 / 1.5).abs() < EPSILON);
         assert!((m[1] - 0.2).abs() < EPSILON);
         assert!((m[2] - 0.2).abs() < EPSILON);
@@ -285,48 +293,31 @@ mod tests {
         let c = [0.2, 0.8, 0.5];
 
         // max(R, G, B) mixing (used in RWTM).
-        let mix_max = ComponentMix { rgb: [0.0, 0.0, 0.0], max: 1.0, min: 0.0, component: 0.0 };
-        let m_max = evaluate_component_mixing(&mix_max, c);
-        assert!((m_max[0] - 0.8).abs() < EPSILON);
-        assert!((m_max[1] - 0.8).abs() < EPSILON);
-        assert!((m_max[2] - 0.8).abs() < EPSILON);
+        let mix_max = ComponentMix { max: 1.0, ..Default::default() };
+        for v in evaluate_component_mixing(&mix_max, c) {
+            assert!((v - 0.8).abs() < EPSILON);
+        }
 
         // min(R, G, B) mixing.
-        let mix_min = ComponentMix { rgb: [0.0, 0.0, 0.0], max: 0.0, min: 1.0, component: 0.0 };
-        let m_min = evaluate_component_mixing(&mix_min, c);
-        assert!((m_min[0] - 0.2).abs() < EPSILON);
-        assert!((m_min[1] - 0.2).abs() < EPSILON);
-        assert!((m_min[2] - 0.2).abs() < EPSILON);
+        let mix_min = ComponentMix { min: 1.0, ..Default::default() };
+        for v in evaluate_component_mixing(&mix_min, c) {
+            assert!((v - 0.2).abs() < EPSILON);
+        }
 
         // Invalid mix with zero sum returns [0, 0, 0].
-        let mix_zero = ComponentMix::default();
-        let m_zero = evaluate_component_mixing(&mix_zero, c);
-        assert_eq!(m_zero, [0.0, 0.0, 0.0]);
+        assert_eq!(evaluate_component_mixing(&ComponentMix::default(), c), [0.0, 0.0, 0.0]);
     }
 
     #[gtest]
     fn test_disabled_adaptive_tone_mapping_is_identity() {
-        let mut agtm = DynamicMetadata {
-            hdr_reference_white: DEFAULT_HDR_REFERENCE_WHITE,
-            has_adaptive_tone_map_flag: false, // disabled
-            baseline_hdr_headroom_log2: DEFAULT_BASELINE_HDR_HEADROOM_LOG2,
-            gain_application_space_chromaticities: CHROMATICITIES_REC2020,
-            ..Default::default()
-        };
-
         // Even with a rule present, disabled flag forces identity.
-        let mut rule = ToneMappingRule::default();
-        rule.alternate_hdr_headroom_log2 = 2.0;
-        rule.use_pchip_slope = true;
-        rule.mix = ComponentMix { rgb: [0.0, 0.0, 0.0], max: 0.0, min: 0.0, component: 1.0 };
-        rule.curve =
-            vec![ControlPoint { x: 0.0, y: 1.0, m: 0.0 }, ControlPoint { x: 64.0, y: 1.0, m: 0.0 }];
-        agtm.rules.push(rule);
-
+        let agtm = DynamicMetadata {
+            has_adaptive_tone_map_flag: false,
+            ..make_metadata(DEFAULT_BASELINE_HDR_HEADROOM_LOG2, vec![const_gain_rule(2.0, 1.0)])
+        };
         let mapper = ToneMapper::new(&agtm, 2.0).unwrap();
         assert!(mapper.is_identity());
-        let out = mapper.tone_map_pixel([0.5, 0.5, 0.5]);
-        assert_eq!(out, [0.5, 0.5, 0.5]);
+        assert_eq!(mapper.tone_map_pixel([0.5, 0.5, 0.5]), [0.5, 0.5, 0.5]);
 
         // Decoded no-tone-map metadata leaves unused fields at default zeros and must also work.
         let minimal = DynamicMetadata {
@@ -334,50 +325,34 @@ mod tests {
             has_adaptive_tone_map_flag: false,
             ..Default::default()
         };
-        let minimal_mapper = ToneMapper::new(&minimal, 2.0).unwrap();
-        assert!(minimal_mapper.is_identity());
+        assert!(ToneMapper::new(&minimal, 2.0).unwrap().is_identity());
     }
 
     #[gtest]
     fn test_linear_gain_rule_applies_expected_gain() {
-        let mut agtm = DynamicMetadata {
-            hdr_reference_white: DEFAULT_HDR_REFERENCE_WHITE,
-            has_adaptive_tone_map_flag: true,
-            baseline_hdr_headroom_log2: DEFAULT_BASELINE_HDR_HEADROOM_LOG2,
-            gain_application_space_chromaticities: CHROMATICITIES_REC2020,
-            ..Default::default()
-        };
-
-        let mut rule = ToneMappingRule::default();
-        rule.alternate_hdr_headroom_log2 = 2.0;
-        rule.use_pchip_slope = true;
-        rule.mix = ComponentMix { rgb: [0.0, 0.0, 0.0], max: 0.0, min: 0.0, component: 1.0 };
-        rule.curve =
-            vec![ControlPoint { x: 0.0, y: 1.0, m: 0.0 }, ControlPoint { x: 64.0, y: 1.0, m: 0.0 }];
-        agtm.rules.push(rule);
+        let agtm =
+            make_metadata(DEFAULT_BASELINE_HDR_HEADROOM_LOG2, vec![const_gain_rule(2.0, 1.0)]);
 
         // Target headroom 2.0: full interpolation to the alternate rule (multiplier = 2^1 = 2.0).
         let mapper_2 = ToneMapper::new(&agtm, 2.0).unwrap();
-        let out_2 = mapper_2.tone_map_pixel([0.5, 0.5, 0.5]);
-        assert!((out_2[0] - 1.0).abs() < EPSILON);
-        assert!((out_2[1] - 1.0).abs() < EPSILON);
-        assert!((out_2[2] - 1.0).abs() < EPSILON);
+        for c in mapper_2.tone_map_pixel([0.5, 0.5, 0.5]) {
+            assert!((c - 1.0).abs() < EPSILON);
+        }
 
         // Target headroom 1.0: halfway between baseline 0.0 and alternate 2.0 (weight = 0.5).
         // Expected gain = 2^(0.5 * 1.0) = sqrt(2) ≈ 1.41421356.
         // Expected output = 0.5 * sqrt(2) ≈ 0.70710678.
         let mapper_1 = ToneMapper::new(&agtm, 1.0).unwrap();
-        let out_1 = mapper_1.tone_map_pixel([0.5, 0.5, 0.5]);
-        assert!((out_1[0] - 0.707107).abs() < EPSILON);
-        assert!((out_1[1] - 0.707107).abs() < EPSILON);
-        assert!((out_1[2] - 0.707107).abs() < EPSILON);
+        for c in mapper_1.tone_map_pixel([0.5, 0.5, 0.5]) {
+            assert!((c - 0.707107).abs() < EPSILON);
+        }
 
         // In-place buffer mapping.
         let mut buffer = vec![0.5, 0.5, 0.5];
         assert!(mapper_1.tone_map_buffer(&mut buffer).is_ok());
-        assert!((buffer[0] - 0.707107).abs() < EPSILON);
-        assert!((buffer[1] - 0.707107).abs() < EPSILON);
-        assert!((buffer[2] - 0.707107).abs() < EPSILON);
+        for c in buffer {
+            assert!((c - 0.707107).abs() < EPSILON);
+        }
     }
 
     #[gtest]
@@ -389,13 +364,7 @@ mod tests {
 
     #[gtest]
     fn test_buffer_length_must_be_multiple_of_three() {
-        let agtm = DynamicMetadata {
-            hdr_reference_white: DEFAULT_HDR_REFERENCE_WHITE,
-            has_adaptive_tone_map_flag: true,
-            baseline_hdr_headroom_log2: DEFAULT_BASELINE_HDR_HEADROOM_LOG2,
-            gain_application_space_chromaticities: CHROMATICITIES_REC2020,
-            ..Default::default()
-        };
+        let agtm = make_metadata(DEFAULT_BASELINE_HDR_HEADROOM_LOG2, vec![]);
         let mapper = ToneMapper::new(&agtm, 0.0).unwrap();
         let mut invalid_buffer = vec![0.5, 0.5, 0.5, 0.5];
         assert!(mapper.tone_map_buffer(&mut invalid_buffer).is_err());
@@ -403,13 +372,7 @@ mod tests {
 
     #[gtest]
     fn test_empty_buffer_succeeds() {
-        let agtm = DynamicMetadata {
-            hdr_reference_white: DEFAULT_HDR_REFERENCE_WHITE,
-            has_adaptive_tone_map_flag: true,
-            baseline_hdr_headroom_log2: DEFAULT_BASELINE_HDR_HEADROOM_LOG2,
-            gain_application_space_chromaticities: CHROMATICITIES_REC2020,
-            ..Default::default()
-        };
+        let agtm = make_metadata(DEFAULT_BASELINE_HDR_HEADROOM_LOG2, vec![]);
         let mapper = ToneMapper::new(&agtm, 0.0).unwrap();
         let mut empty_vec: Vec<f32> = Vec::new();
         assert!(mapper.tone_map_buffer(&mut empty_vec).is_ok());
@@ -417,35 +380,22 @@ mod tests {
 
     #[gtest]
     fn test_zero_component_weight_shares_gain() {
-        let mut agtm = DynamicMetadata {
-            hdr_reference_white: DEFAULT_HDR_REFERENCE_WHITE,
-            has_adaptive_tone_map_flag: true,
-            baseline_hdr_headroom_log2: DEFAULT_BASELINE_HDR_HEADROOM_LOG2,
-            gain_application_space_chromaticities: CHROMATICITIES_REC2020,
-            ..Default::default()
+        let rule = ToneMappingRule {
+            mix: ComponentMix { rgb: [0.2627, 0.6780, 0.0593], ..Default::default() },
+            ..make_component_rule(1.0, &[(0.0, 0.0), (1.0, 1.0)])
         };
-
-        let mut rule = ToneMappingRule::default();
-        rule.alternate_hdr_headroom_log2 = 1.0;
-        rule.use_pchip_slope = true;
-        rule.mix =
-            ComponentMix { rgb: [0.2627, 0.6780, 0.0593], max: 0.0, min: 0.0, component: 0.0 };
-        rule.curve =
-            vec![ControlPoint { x: 0.0, y: 0.0, m: 0.0 }, ControlPoint { x: 1.0, y: 1.0, m: 1.0 }];
-        agtm.rules.push(rule);
-
+        let agtm = make_metadata(DEFAULT_BASELINE_HDR_HEADROOM_LOG2, vec![rule]);
         let mapper = ToneMapper::new(&agtm, 1.0).unwrap();
 
         // Non-gray colored input:
-        let c = [0.8, 0.4, 0.2];
-        let out = mapper.tone_map_pixel(c);
-
         // Mixed luma = 0.2627 * 0.8 + 0.6780 * 0.4 + 0.0593 * 0.2 = 0.49322.
         // Gain = 2^0.49322 ≈ 1.4075986 applied equally to all channels.
+        let c = [0.8, 0.4, 0.2];
+        let out = mapper.tone_map_pixel(c);
         let expected_multiplier = 0.49322f32.exp2();
-        assert!((out[0] - c[0] * expected_multiplier).abs() < EPSILON);
-        assert!((out[1] - c[1] * expected_multiplier).abs() < EPSILON);
-        assert!((out[2] - c[2] * expected_multiplier).abs() < EPSILON);
+        for i in 0..3 {
+            assert!((out[i] - c[i] * expected_multiplier).abs() < EPSILON);
+        }
 
         // Since the same gain is shared across channels, color ratios are preserved:
         assert!((out[0] / out[1] - c[0] / c[1]).abs() < EPSILON);
@@ -454,35 +404,17 @@ mod tests {
 
     #[gtest]
     fn test_hdr_highlight_inputs_larger_than_one() {
-        let mut agtm = DynamicMetadata {
-            hdr_reference_white: DEFAULT_HDR_REFERENCE_WHITE,
-            has_adaptive_tone_map_flag: true,
-            baseline_hdr_headroom_log2: 2.0,
-            gain_application_space_chromaticities: CHROMATICITIES_REC2020,
-            ..Default::default()
-        };
-
-        let mut rule = ToneMappingRule::default();
-        rule.alternate_hdr_headroom_log2 = 0.0;
-        rule.use_pchip_slope = true;
-        rule.mix = ComponentMix { rgb: [0.0, 0.0, 0.0], max: 0.0, min: 0.0, component: 1.0 };
         // Compressive tone mapping curve: (0, 0), (1.0, -0.5), (4.0, -1.0)
-        rule.curve = vec![
-            ControlPoint { x: 0.0, y: 0.0, m: 0.0 },
-            ControlPoint { x: 1.0, y: -0.5, m: 0.0 },
-            ControlPoint { x: 4.0, y: -1.0, m: 0.0 },
-        ];
-        agtm.rules.push(rule);
-
+        let rule = make_component_rule(0.0, &[(0.0, 0.0), (1.0, -0.5), (4.0, -1.0)]);
+        let agtm = make_metadata(2.0, vec![rule]);
         let mapper = ToneMapper::new(&agtm, 0.0).unwrap();
 
         // Input highlight pixel with values > 1.0 (e.g. 4.0).
         // At x = 4.0, y = -1.0 in log2 space, gain is 2^(-1) = 0.5.
         // Output should be 4.0 * 0.5 = 2.0.
-        let out = mapper.tone_map_pixel([4.0, 4.0, 4.0]);
-        assert!((out[0] - 2.0).abs() < EPSILON);
-        assert!((out[1] - 2.0).abs() < EPSILON);
-        assert!((out[2] - 2.0).abs() < EPSILON);
+        for c in mapper.tone_map_pixel([4.0, 4.0, 4.0]) {
+            assert!((c - 2.0).abs() < EPSILON);
+        }
 
         // Buffer mapping with SDR-relative HDR values > 1.0
         let mut hdr_buffer = vec![1.0, 2.0, 4.0];
@@ -495,23 +427,11 @@ mod tests {
 
     #[gtest]
     fn test_logarithmic_extrapolation_rolls_off_highlights() {
-        let mut agtm = DynamicMetadata {
-            hdr_reference_white: DEFAULT_HDR_REFERENCE_WHITE,
-            has_adaptive_tone_map_flag: true,
-            baseline_hdr_headroom_log2: DEFAULT_BASELINE_HDR_HEADROOM_LOG2,
-            gain_application_space_chromaticities: CHROMATICITIES_REC2020,
-            ..Default::default()
-        };
-
-        let mut rule = ToneMappingRule::default();
-        rule.alternate_hdr_headroom_log2 = 2.0;
-        rule.use_pchip_slope = true;
-        rule.mix = ComponentMix { rgb: [0.0, 0.0, 0.0], max: 0.0, min: 0.0, component: 1.0 };
         // Control points end at x = 1.0, y = 0.0
-        rule.curve =
-            vec![ControlPoint { x: 0.0, y: 0.0, m: 0.0 }, ControlPoint { x: 1.0, y: 0.0, m: 0.0 }];
-        agtm.rules.push(rule);
-
+        let agtm = make_metadata(
+            DEFAULT_BASELINE_HDR_HEADROOM_LOG2,
+            vec![make_component_rule(2.0, &[(0.0, 0.0), (1.0, 0.0)])],
+        );
         let mapper = ToneMapper::new(&agtm, 2.0).unwrap();
 
         // According to Section 6.5.3, for x > x_{N-1}:
@@ -519,215 +439,122 @@ mod tests {
         // Mapped value = x * 2^gain(x) = x_{N-1} * 2^y_{N-1} = 1.0 * 2^0 = 1.0.
         // The output should be clamped/rolled-off to exactly 1.0 for all x >= 1.0.
         for highlight_val in [1.0, 1.5, 2.0, 4.0, 8.0] {
-            let out = mapper.tone_map_pixel([highlight_val, highlight_val, highlight_val]);
-            assert!((out[0] - 1.0).abs() < EPSILON);
-            assert!((out[1] - 1.0).abs() < EPSILON);
-            assert!((out[2] - 1.0).abs() < EPSILON);
+            for c in mapper.tone_map_pixel([highlight_val; 3]) {
+                assert!((c - 1.0).abs() < EPSILON);
+            }
         }
     }
 
     #[gtest]
     fn test_flat_extrapolation_below_leftmost_control_point() {
-        let mut agtm = DynamicMetadata {
-            hdr_reference_white: DEFAULT_HDR_REFERENCE_WHITE,
-            has_adaptive_tone_map_flag: true,
-            baseline_hdr_headroom_log2: DEFAULT_BASELINE_HDR_HEADROOM_LOG2,
-            gain_application_space_chromaticities: CHROMATICITIES_REC2020,
-            ..Default::default()
-        };
-
-        let mut rule = ToneMappingRule::default();
-        rule.alternate_hdr_headroom_log2 = 2.0;
-        rule.use_pchip_slope = true;
-        rule.mix = ComponentMix { rgb: [0.0, 0.0, 0.0], max: 0.0, min: 0.0, component: 1.0 };
         // Leftmost control point starts at x = 0.5 with gain y = 1.0 (multiplier 2^1 = 2.0).
-        rule.curve =
-            vec![ControlPoint { x: 0.5, y: 1.0, m: 0.0 }, ControlPoint { x: 2.0, y: 0.0, m: 0.0 }];
-        agtm.rules.push(rule);
-
+        let agtm = make_metadata(
+            DEFAULT_BASELINE_HDR_HEADROOM_LOG2,
+            vec![make_component_rule(2.0, &[(0.5, 1.0), (2.0, 0.0)])],
+        );
         let mapper = ToneMapper::new(&agtm, 2.0).unwrap();
 
         // For any input x <= x_0 (i.e. x <= 0.5), Section 6.5.2 specifies that gain(x) = y_0 = 1.0.
         // The mapped value is x * 2^1.0 = 2 * x.
         for low_val in [0.0, 0.05, 0.1, 0.25, 0.5] {
-            let out = mapper.tone_map_pixel([low_val, low_val, low_val]);
-            let expected = low_val * 2.0;
-            assert!((out[0] - expected).abs() < EPSILON);
-            assert!((out[1] - expected).abs() < EPSILON);
-            assert!((out[2] - expected).abs() < EPSILON);
+            for c in mapper.tone_map_pixel([low_val; 3]) {
+                assert!((c - low_val * 2.0).abs() < EPSILON);
+            }
         }
     }
 
     #[gtest]
     fn test_custom_slopes_when_use_pchip_slope_is_false() {
-        let mut agtm = DynamicMetadata {
-            hdr_reference_white: DEFAULT_HDR_REFERENCE_WHITE,
-            has_adaptive_tone_map_flag: true,
-            baseline_hdr_headroom_log2: DEFAULT_BASELINE_HDR_HEADROOM_LOG2,
-            gain_application_space_chromaticities: CHROMATICITIES_REC2020,
-            ..Default::default()
-        };
-
         // Rule with use_pchip_slope = false and custom slopes.
         // Points (0, 0) and (1, 0).
         // With use_pchip_slope = true, PCHIP slopes would be 0, yielding flat y=0 everywhere.
         // With custom slopes m_0 = 2.0, m_1 = -2.0, the Hermite cubic polynomial evaluates at x =
         // 0.5: y(0.5) = 0.125 * 1.0 * 2.0 + (-0.125) * 1.0 * (-2.0) = 0.5.
-        let mut rule = ToneMappingRule::default();
-        rule.alternate_hdr_headroom_log2 = 1.0;
-        rule.use_pchip_slope = false;
-        rule.mix = ComponentMix { rgb: [0.0, 0.0, 0.0], max: 0.0, min: 0.0, component: 1.0 };
-        rule.curve =
-            vec![ControlPoint { x: 0.0, y: 0.0, m: 2.0 }, ControlPoint { x: 1.0, y: 0.0, m: -2.0 }];
-        agtm.rules.push(rule);
+        let mut rule = ToneMappingRule {
+            use_pchip_slope: false,
+            ..make_component_rule(1.0, &[(0.0, 0.0), (1.0, 0.0)])
+        };
+        rule.curve[0].m = 2.0;
+        rule.curve[1].m = -2.0;
+        let agtm = make_metadata(DEFAULT_BASELINE_HDR_HEADROOM_LOG2, vec![rule]);
 
         let mapper = ToneMapper::new(&agtm, 1.0).unwrap();
 
         // At x = 0.5, gain is 0.5 log2, so output = 0.5 * 2^0.5 ≈ 0.707107.
-        let out = mapper.tone_map_pixel([0.5, 0.5, 0.5]);
-        assert!((out[0] - 0.707107).abs() < EPSILON);
+        assert!((mapper.tone_map_pixel([0.5; 3])[0] - 0.707107).abs() < EPSILON);
 
         // For comparison, verify that with use_pchip_slope = true on the same curve,
         // the slopes are overwritten to 0.0 and gain is 0.0 (output = 0.5).
         let mut pchip_agtm = agtm.clone();
         pchip_agtm.rules[0].use_pchip_slope = true;
         let pchip_mapper = ToneMapper::new(&pchip_agtm, 1.0).unwrap();
-        let pchip_out = pchip_mapper.tone_map_pixel([0.5, 0.5, 0.5]);
-        assert!((pchip_out[0] - 0.5).abs() < EPSILON);
+        assert!((pchip_mapper.tone_map_pixel([0.5; 3])[0] - 0.5).abs() < EPSILON);
     }
 
     #[gtest]
     fn test_interpolation_between_two_alternate_rules() {
-        let mut agtm = DynamicMetadata {
-            hdr_reference_white: DEFAULT_HDR_REFERENCE_WHITE,
-            has_adaptive_tone_map_flag: true,
-            baseline_hdr_headroom_log2: DEFAULT_BASELINE_HDR_HEADROOM_LOG2,
-            gain_application_space_chromaticities: CHROMATICITIES_REC2020,
-            ..Default::default()
-        };
-
         // Rule 1: alternate headroom = 1.0, constant gain = +1.0 in log2 (multiplier = 2.0).
-        let mut rule1 = ToneMappingRule::default();
-        rule1.alternate_hdr_headroom_log2 = 1.0;
-        rule1.use_pchip_slope = true;
-        rule1.mix = ComponentMix { rgb: [0.0, 0.0, 0.0], max: 0.0, min: 0.0, component: 1.0 };
-        rule1.curve =
-            vec![ControlPoint { x: 0.0, y: 1.0, m: 0.0 }, ControlPoint { x: 64.0, y: 1.0, m: 0.0 }];
-        agtm.rules.push(rule1);
-
         // Rule 2: alternate headroom = 3.0, constant gain = +3.0 in log2 (multiplier = 8.0).
-        let mut rule2 = ToneMappingRule::default();
-        rule2.alternate_hdr_headroom_log2 = 3.0;
-        rule2.use_pchip_slope = true;
-        rule2.mix = ComponentMix { rgb: [0.0, 0.0, 0.0], max: 0.0, min: 0.0, component: 1.0 };
-        rule2.curve =
-            vec![ControlPoint { x: 0.0, y: 3.0, m: 0.0 }, ControlPoint { x: 64.0, y: 3.0, m: 0.0 }];
-        agtm.rules.push(rule2);
+        let agtm = make_metadata(
+            DEFAULT_BASELINE_HDR_HEADROOM_LOG2,
+            vec![const_gain_rule(1.0, 1.0), const_gain_rule(3.0, 3.0)],
+        );
 
         // Target headroom 2.0 is midway between Rule 1 (1.0) and Rule 2 (3.0).
         // It must interpolate between Rule 1 and Rule 2 (NOT baseline 0.0).
         // Expected blended log2 gain = 0.5 * 1.0 + 0.5 * 3.0 = 2.0.
         // Output multiplier = 2^2.0 = 4.0.
         let mapper = ToneMapper::new(&agtm, 2.0).unwrap();
-        let in_pixel = [0.2, 0.2, 0.2];
-        let out_pixel = mapper.tone_map_pixel(in_pixel);
-        assert!((out_pixel[0] - 0.8).abs() < EPSILON);
-        assert!((out_pixel[1] - 0.8).abs() < EPSILON);
-        assert!((out_pixel[2] - 0.8).abs() < EPSILON);
+        for c in mapper.tone_map_pixel([0.2; 3]) {
+            assert!((c - 0.8).abs() < EPSILON);
+        }
     }
 
     #[gtest]
     fn test_baseline_headroom_between_rules() {
         // Baseline headroom = 2.0 (e.g. 800 nits master).
         // Candidate headroom order will be: Rule A (0.0), Baseline (2.0), Rule B (4.0).
-        let mut agtm = DynamicMetadata {
-            hdr_reference_white: DEFAULT_HDR_REFERENCE_WHITE,
-            has_adaptive_tone_map_flag: true,
-            baseline_hdr_headroom_log2: 2.0,
-            gain_application_space_chromaticities: CHROMATICITIES_REC2020,
-            ..Default::default()
-        };
-
         // Rule A (downward tone mapping to SDR): alternate headroom = 0.0, constant gain = -1.0.
-        let mut rule_a = ToneMappingRule::default();
-        rule_a.alternate_hdr_headroom_log2 = 0.0;
-        rule_a.use_pchip_slope = true;
-        rule_a.mix = ComponentMix { rgb: [0.0, 0.0, 0.0], max: 0.0, min: 0.0, component: 1.0 };
-        rule_a.curve = vec![
-            ControlPoint { x: 0.0, y: -1.0, m: 0.0 },
-            ControlPoint { x: 64.0, y: -1.0, m: 0.0 },
-        ];
-        agtm.rules.push(rule_a);
-
         // Rule B (upward expansion): alternate headroom = 4.0, constant gain = +1.0.
-        let mut rule_b = ToneMappingRule::default();
-        rule_b.alternate_hdr_headroom_log2 = 4.0;
-        rule_b.use_pchip_slope = true;
-        rule_b.mix = ComponentMix { rgb: [0.0, 0.0, 0.0], max: 0.0, min: 0.0, component: 1.0 };
-        rule_b.curve =
-            vec![ControlPoint { x: 0.0, y: 1.0, m: 0.0 }, ControlPoint { x: 64.0, y: 1.0, m: 0.0 }];
-        agtm.rules.push(rule_b);
+        let agtm = make_metadata(2.0, vec![const_gain_rule(0.0, -1.0), const_gain_rule(4.0, 1.0)]);
 
         // Target headroom 1.0 (between Rule A at 0.0 and Baseline at 2.0):
         // 50% Rule A (-1.0) + 50% Baseline (0.0) => log2 gain = -0.5 => multiplier = 2^-0.5 ≈
         // 0.707107.
         let mapper_down = ToneMapper::new(&agtm, 1.0).unwrap();
-        let out_down = mapper_down.tone_map_pixel([1.0, 1.0, 1.0]);
-        assert!((out_down[0] - 0.707107).abs() < EPSILON);
+        assert!((mapper_down.tone_map_pixel([1.0; 3])[0] - 0.707107).abs() < EPSILON);
 
         // Target headroom 3.0 (between Baseline at 2.0 and Rule B at 4.0):
         // 50% Baseline (0.0) + 50% Rule B (+1.0) => log2 gain = +0.5 => multiplier = 2^0.5 ≈
         // 1.414214.
         let mapper_up = ToneMapper::new(&agtm, 3.0).unwrap();
-        let out_up = mapper_up.tone_map_pixel([1.0, 1.0, 1.0]);
-        assert!((out_up[0] - 1.414214).abs() < EPSILON);
+        assert!((mapper_up.tone_map_pixel([1.0; 3])[0] - 1.414214).abs() < EPSILON);
     }
 
     #[gtest]
     fn test_target_headroom_beyond_extremes_clamping() {
-        let mut agtm = DynamicMetadata {
-            hdr_reference_white: DEFAULT_HDR_REFERENCE_WHITE,
-            has_adaptive_tone_map_flag: true,
-            baseline_hdr_headroom_log2: 1.0,
-            gain_application_space_chromaticities: CHROMATICITIES_REC2020,
-            ..Default::default()
-        };
-
-        let mut rule = ToneMappingRule::default();
-        rule.alternate_hdr_headroom_log2 = 2.0;
-        rule.use_pchip_slope = true;
-        rule.mix = ComponentMix { rgb: [0.0, 0.0, 0.0], max: 0.0, min: 0.0, component: 1.0 };
-        rule.curve =
-            vec![ControlPoint { x: 0.0, y: 1.0, m: 0.0 }, ControlPoint { x: 64.0, y: 1.0, m: 0.0 }];
-        agtm.rules.push(rule);
+        let agtm = make_metadata(1.0, vec![const_gain_rule(2.0, 1.0)]);
 
         // Target headroom 5.0 > max alternate headroom (2.0).
         // Clamps to Rule 1 weight = 1.0, multiplier = 2^1 = 2.0.
         let mapper_high = ToneMapper::new(&agtm, 5.0).unwrap();
-        let out_high = mapper_high.tone_map_pixel([0.5, 0.5, 0.5]);
-        assert!((out_high[0] - 1.0).abs() < EPSILON);
+        assert!((mapper_high.tone_map_pixel([0.5; 3])[0] - 1.0).abs() < EPSILON);
 
         // Target headroom 0.0 < min baseline headroom (1.0).
         // Clamps to baseline weight = 1.0, identity multiplier = 1.0.
         let mapper_low = ToneMapper::new(&agtm, 1.0).unwrap();
-        let out_low = mapper_low.tone_map_pixel([0.5, 0.5, 0.5]);
-        assert!((out_low[0] - 0.5).abs() < EPSILON);
+        assert!((mapper_low.tone_map_pixel([0.5; 3])[0] - 0.5).abs() < EPSILON);
     }
 
     #[gtest]
     fn test_reference_white_tone_mapping_rwtm() {
         let agtm = DynamicMetadata {
-            hdr_reference_white: DEFAULT_HDR_REFERENCE_WHITE,
-            has_adaptive_tone_map_flag: true,
             use_reference_white_tone_mapping_flag: true,
-            baseline_hdr_headroom_log2: 2.0,
-            gain_application_space_chromaticities: CHROMATICITIES_REC2020,
-            rules: vec![],
+            ..make_metadata(2.0, vec![])
         };
 
         // Target headroom 2.0 equals baseline -> identity mapper.
-        let mapper_base = ToneMapper::new(&agtm, 2.0).unwrap();
-        assert!(mapper_base.is_identity());
+        assert!(ToneMapper::new(&agtm, 2.0).unwrap().is_identity());
 
         // Target headroom 0.0 (tone mapping from 4x SDR down to SDR).
         // populate_using_rwtm generates rules and ToneMapper::new initializes successfully.
@@ -735,7 +562,7 @@ mod tests {
         assert!(!mapper_sdr.is_identity());
 
         // Reference white at x = 1.0 should tone map without panics or NaNs.
-        let out = mapper_sdr.tone_map_pixel([1.0, 1.0, 1.0]);
+        let out = mapper_sdr.tone_map_pixel([1.0; 3]);
         assert!(out[0].is_finite() && out[0] > 0.0);
         assert!((out[0] - out[1]).abs() < EPSILON);
         assert!((out[1] - out[2]).abs() < EPSILON);

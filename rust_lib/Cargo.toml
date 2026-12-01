@@ -1,6 +1,6 @@
 [package]
 name = "libsmpte2094-50"
-version = "0.1.10"
+version = "0.1.11"
 edition = "2021"
 description = "SMPTE 2094-50 serialization/deserialization and utils"
 readme = "../README.md"
